@@ -12,6 +12,7 @@ plain text. Plain HTTP works only when the issuer itself is HTTP (local dev).
 
 from __future__ import annotations
 
+import os
 from http import HTTPStatus
 from typing import Any
 from urllib.parse import urlsplit
@@ -52,7 +53,10 @@ class SSOClient:
         self._client_secret = client_secret
 
     async def login(self, credentials: SACredentials) -> TokenBundle:
-        """Password grant for the SA."""
+        """Authenticate the SA using the configured grant type."""
+        grant = os.environ.get("SA_LOGIN_GRANT_TYPE", "client_credentials")
+        if grant == "client_credentials":
+            return await self._client_credentials_grant(credentials)
         return await self._grant(
             {
                 "grant_type": "password",
@@ -61,6 +65,39 @@ class SSOClient:
                 "scope": DEFAULT_SSO_SCOPE,
             }
         )
+
+    async def _client_credentials_grant(
+        self, credentials: SACredentials
+    ) -> TokenBundle:
+        """Client credentials grant — SA username/password as client_id/secret."""
+        token_url = await self.token_endpoint()
+        form = {
+            "grant_type": "client_credentials",
+            "client_id": credentials.username,
+            "client_secret": credentials.password,
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=SSO_HTTP_TIMEOUT_SECONDS, verify=True
+            ) as client:
+                resp = await client.post(token_url, data=form)
+                resp.raise_for_status()
+                data = resp.json()
+            return TokenBundle(
+                access_token=data["access_token"],
+                refresh_token=data.get("refresh_token", ""),
+                expires_in=data.get("expires_in", 300),
+            )
+        except httpx.HTTPStatusError as exc:
+            raise SALoginFailed(
+                f"client_credentials grant failed: {exc.response.status_code}"
+            ) from None
+        except httpx.HTTPError as exc:
+            raise SSOUnavailable(str(exc)) from None
+        except (ValueError, KeyError) as exc:
+            raise SALoginFailed(
+                f"client_credentials response invalid: {type(exc).__name__}"
+            ) from None
 
     async def refresh(self, refresh_token: str) -> TokenBundle:
         """Refresh grant."""
@@ -125,11 +162,10 @@ class SSOClient:
                 resp.raise_for_status()
                 data: dict[str, Any] = resp.json()
         except httpx.HTTPStatusError as exc:
-            # Never include the body: it may echo the password.
             code = exc.response.status_code
             if code >= 500 or code == HTTPStatus.TOO_MANY_REQUESTS:
-                # SSO down or throttling us: not the credentials, retry later.
                 raise SSOUnavailable(f"SSO grant failed: HTTP {code}") from None
+            # Never include the body: it may echo the password.
             raise SALoginFailed(f"SSO grant failed: HTTP {code}") from None
         except (httpx.HTTPError, ValueError) as exc:
             # Network error, timeout or unreadable response: SSO's side.
